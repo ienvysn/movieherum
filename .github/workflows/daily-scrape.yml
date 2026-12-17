@@ -21,6 +21,9 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
+      - name: Install Playwright Browser (for QFX)
+        run: npx playwright install --with-deps chromium
+
       - name: Build + Start Next.js (Background)
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
@@ -33,8 +36,6 @@ jobs:
           nohup npm run start > server.log 2>&1 &
           npx -y wait-on --timeout 120000 http-get://127.0.0.1:3000 || (echo "Next.js server failed to start (last 200 lines):" && tail -n 200 server.log && exit 1)
 
-      # QFX is temporarily disabled: its endpoints are behind Cloudflare and a
-      # failure here would abort the rest of the scrapers. Re-enable when fixed.
       - name: Run All Scrapers
         run: |
           set -euo pipefail
@@ -63,6 +64,18 @@ jobs:
           curl -fsS --retry 3 --retry-all-errors -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" http://127.0.0.1:3000/api/scrape/fcube
 
           echo "All scraping tasks have completed successfully!"
+
+      # QFX is behind Cloudflare; the Playwright-based script is used instead of
+      # the HTTP API route. It runs isolated so a QFX failure never breaks others.
+      - name: Run QFX Scraper (Playwright, isolated)
+        continue-on-error: true
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          echo "Starting QFX Scraper (Playwright)..."
+          node scripts/scrape-qfx.mjs
 
       - name: Display Server Logs on Failure
         if: failure()

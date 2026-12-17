@@ -53,10 +53,16 @@ export default async function handler(req, res) {
     console.log(`✅ Deleted ${orphanedDeleteCount} isolated movies.`);
 
     const activeMoviesToSync = allMovies.filter(m => activeMovieIds.has(m.id));
-    const pendingTMDB = activeMoviesToSync.filter(m => !m.tmdb_id);
+    // Sync movies with no TMDB id yet. (tmdb_id -1 means "looked up, not found" and is skipped.)
+    const pendingTMDB = activeMoviesToSync.filter(m => m.tmdb_id == null);
     let tmdbSuccessCount = 0;
 
-    if (pendingTMDB.length > 0) {
+    const hasTMDBKey = Boolean(process.env.TMDB_API_KEY?.trim());
+    if (pendingTMDB.length > 0 && !hasTMDBKey) {
+      console.warn("⚠️ TMDB_API_KEY is missing; skipping TMDB sync so movies can be retried later.");
+    }
+
+    if (pendingTMDB.length > 0 && hasTMDBKey) {
       console.log(`🔄 Syncing TMDB details for ${pendingTMDB.length} movies...`);
 
       for (const movie of pendingTMDB) {
@@ -87,7 +93,7 @@ export default async function handler(req, res) {
             tmdbSuccessCount++;
           }
         } else {
-
+          // Mark as attempted-but-not-found so we don't hammer TMDB every run.
           await supabase.from("movies").update({ tmdb_id: -1 }).eq("id", movie.id);
         }
       }
