@@ -16,7 +16,10 @@ export default async function handler(req, res) {
     for (let i = 0; i < 4; i++) {
       const d = new Date();
       d.setDate(d.getDate() + i);
-      targetDates.push(d.toISOString().split("T")[0]);
+      const yyyy = d.getFullYear();
+      const mm = (d.getMonth() + 1).toString().padStart(2, "0");
+      const dd = d.getDate().toString().padStart(2, "0");
+      targetDates.push(`${yyyy}-${mm}-${dd}`);
     }
 
     const { data: allCinemas, error: cineError } = await supabase
@@ -36,11 +39,14 @@ export default async function handler(req, res) {
         screens: ""
       };
 
-      const fetchRes = await fetch("https://www.onecinemas.com/nowshowing/GetNowShowingDate", {
+      const fetchRes = await fetch("https://onecinemas.com.np/nowshowing/GetNowShowingDate", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Accept": "application/json"
+          Accept: "application/json",
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          Referer: "https://onecinemas.com.np/",
+          Origin: "https://onecinemas.com.np",
         },
         body: JSON.stringify(payload)
       });
@@ -67,7 +73,11 @@ export default async function handler(req, res) {
           .upsert(
             {
               title: cleanTitle,
-              poster_url: movie.PostImage || null,
+              poster_url: movie.PostImage
+                ? movie.PostImage.startsWith("http")
+                  ? movie.PostImage
+                  : `https://onecinemas.com.np/images/cinema/movies/poster/${movie.PostImage}`
+                : null,
               genre: movie.MovieGenre || null,
             },
             { onConflict: "title" },
@@ -85,11 +95,14 @@ export default async function handler(req, res) {
           detailPayload.append('ShowDate', showDate);
           detailPayload.append('MovieID', movie.MovieID);
 
-          const showtimesRes = await fetch("https://www.onecinemas.com/moviedetail/GetMovieDetailList", {
+          const showtimesRes = await fetch("https://onecinemas.com.np/moviedetail/GetMovieDetailList", {
             method: "POST",
             headers: {
               "Content-Type": "application/x-www-form-urlencoded",
-              "Accept": "application/json",
+              Accept: "application/json",
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+              Referer: "https://onecinemas.com.np/show-timings",
+              Origin: "https://onecinemas.com.np",
             },
             body: detailPayload.toString()
           });
@@ -171,7 +184,7 @@ export default async function handler(req, res) {
                         cinema_id: cinemaMatch.id,
                         start_time: formattedStartTime,
                         price: ticketPrice,
-                        booking_url: `https://www.onecinemas.com/showdetail/${show.ShowID}`,
+                        booking_url: `https://onecinemas.com.np/showdetail/${show.ShowID}`,
                       },
                       { onConflict: "movie_id, cinema_id, start_time" },
                    );

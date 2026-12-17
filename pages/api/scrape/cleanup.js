@@ -12,13 +12,17 @@ export default async function handler(req, res) {
   try {
     console.log("🧹 Starting Maintenance: Cleanup & TMDB Sync at", new Date().toISOString());
 
-    const nowIsoString = new Date().toISOString();
+    // Scrapers store local Nepal time (UTC+05:45) as naive strings, so compare against
+    // local time instead of UTC. Otherwise today's evening shows linger in the DB.
+    const nowLocalString = new Date(Date.now() + 5.75 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 19);
 
-    console.log(`Deleting showtimes where start_time <= ${nowIsoString}`);
+    console.log(`Deleting showtimes where start_time <= ${nowLocalString}`);
     const { data: deletedShowtimes, error: deleteSTError } = await supabase
       .from("showtimes")
       .delete()
-      .lte("start_time", nowIsoString)
+      .lte("start_time", nowLocalString)
       .select("id");
 
     if (deleteSTError) throw new Error(`Failed to delete old showtimes: ${deleteSTError.message}`);

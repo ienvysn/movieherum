@@ -171,7 +171,10 @@ export default async function handler(req, res) {
         for (const cubeEl of cubeElements) {
           const cubeName = $(cubeEl).find("span").first().text().trim();
 
-          const timeElements = $(cubeEl).find(".cube-times-wrapper > span.disabled, .cube-times-wrapper > a.show-time").toArray();
+          // Only bookable showtimes expose data-movie; disabled/sold-out slots do not.
+          const timeElements = $(cubeEl)
+            .find('.cube-times-wrapper > a.show-time[data-movie]')
+            .toArray();
           for (const timeEl of timeElements) {
             const timeStrRaw = $(timeEl).text().replace(/SOLD OUT/gi, "").trim();
             const timeRegex = /(\d{1,2}):(\d{2})\s*(AM|PM)/i;

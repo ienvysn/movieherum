@@ -5,25 +5,56 @@ import { fetchTMDBDetails } from "../../../lib/tmdb.js";
 
 export const dynamic = "force-dynamic";
 
+function convertTime12to24(time12h) {
+  const [time, modifier] = (time12h || "").split(" ");
+  let [hours, minutes] = (time || "").split(":");
+  if (!hours || !minutes) return null;
+
+  if (hours === "12") hours = "00";
+  if (modifier && modifier.toUpperCase() === "PM") {
+    hours = parseInt(hours, 10) + 12;
+  }
+
+  return `${hours.toString().padStart(2, "0")}:${minutes}:00`;
+}
+
+function formatDuration(minutes) {
+  const value = Number(minutes);
+  if (!value || Number.isNaN(value)) return null;
+  const hours = Math.floor(value / 60);
+  const mins = value % 60;
+  if (hours > 0 && mins > 0) return `${hours}h ${mins}min`;
+  if (hours > 0) return `${hours}h`;
+  return `${mins}min`;
+}
+
+function getTicketPrice(dayOfWeek, hourInt) {
+  const isMorning = hourInt < 11;
+  const isOfferDay = dayOfWeek === 3 || dayOfWeek === 4;
+  const isWeekend = dayOfWeek === 0 || dayOfWeek === 5 || dayOfWeek === 6;
+
+  if (isOfferDay) return 175;
+  if (isWeekend) return isMorning ? 200 : 400;
+  return isMorning ? 150 : 300;
+}
+
 export default async function handler(req, res) {
   const authHeader = req.headers.authorization;
   if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
-    return res.status(401).json({ success: false, message: 'Unauthorized' });
+    return res.status(401).json({ success: false, message: "Unauthorized" });
   }
+
   try {
     console.log("🚀 Starting Ranjana Cineplex Scrape...");
 
     const targetDates = [];
-    const dateObjs = [];
     for (let i = 0; i < 4; i++) {
       const d = new Date();
       d.setDate(d.getDate() + i);
       const yyyy = d.getFullYear();
       const mm = (d.getMonth() + 1).toString().padStart(2, "0");
       const dd = d.getDate().toString().padStart(2, "0");
-
-      targetDates.push(`${mm}/${dd}/${yyyy}`);
-      dateObjs.push(`${yyyy}-${mm}-${dd}`);
+      targetDates.push({ display: `${mm}-${dd}-${yyyy}`, iso: `${yyyy}-${mm}-${dd}` });
     }
 
     const { data: allCinemas, error: cineError } = await supabase
@@ -35,30 +66,25 @@ export default async function handler(req, res) {
     }
 
     let totalMoviesProcessed = 0;
+    const enrichedTitles = new Set();
 
-    for (let i = 0; i < targetDates.length; i++) {
-      const showDate = targetDates[i];
-      const isoDate = dateObjs[i];
-      console.log(`\n📅 Scraping Ranjana Cineplex for date: ${showDate}`);
-
-      const payload = {
-        PortalId: 1,
-        ShowDate: showDate,
-        AppPath: "/",
-        CurrentMovieID: 0,
-        username: "",
-        locationID: 0,
-      };
+    for (const { display, iso } of targetDates) {
+      console.log(`\n📅 Scraping Ranjana Cineplex for date: ${display}`);
 
       const fetchRes = await fetch(
-        "https://www.ranjanacineplex.com/Modules/CineSite/Movies/NowShowingWebService.asmx/GetNowShowing",
+        "https://www.ranjanacineplex.com/showtimings/GetMovieDetailList",
         {
           method: "POST",
+          cache: "no-store",
           headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            Accept: "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+            Accept: "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            Referer: "https://www.ranjanacineplex.com/showtimings",
+            Origin: "https://www.ranjanacineplex.com",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
           },
-          body: JSON.stringify(payload),
+          body: new URLSearchParams({ ShowDate: display }).toString(),
         }
       );
 
@@ -66,45 +92,65 @@ export default async function handler(req, res) {
         console.error(`❌ Failed to fetch from Ranjana API: ${fetchRes.status}`);
         await sendAlert(`Failed to fetch from Ranjana API. Status: ${fetchRes.status}`);
         return res.status(200).json({
-            success: false,
-            message: `Ranjana API down (Status: ${fetchRes.status})`,
-            error: await fetchRes.text()
+          success: false,
+          message: `Ranjana API down (Status: ${fetchRes.status})`,
+          error: await fetchRes.text(),
         });
       }
 
-      const jsonResponse = await fetchRes.json();
-      const data = jsonResponse.d;
-
-      if (!data || !Array.isArray(data) || data.length === 0) {
-        console.log(`No movies found for ${showDate}. Skipping.`);
+      const movies = await fetchRes.json();
+      if (!Array.isArray(movies) || movies.length === 0) {
+        console.log(`No movies found for ${display}. Skipping.`);
         continue;
       }
 
-      console.log(`🎬 Picked up ${data.length} movies from Ranjana Cineplex.`);
-      totalMoviesProcessed += data.length;
+      console.log(`🎬 Picked up ${movies.length} movies from Ranjana Cineplex.`);
+      totalMoviesProcessed += movies.length;
 
-      for (const movie of data) {
-        const cleanTitle = normalizeTitle(movie.Movie);
-        console.log(`🔍 Processing Ranjana movie: ${cleanTitle}`);
+      for (const movie of movies) {
+        const cleanTitle = normalizeTitle(movie.MovieName || movie.Movie);
+        if (!cleanTitle) continue;
 
-        // Fetch rich metadata fallback
-        const tmdbData = await fetchTMDBDetails(cleanTitle);
+        const { data: existingMovie } = await supabase
+          .from("movies")
+          .select("tmdb_id, details_source")
+          .eq("title", cleanTitle)
+          .maybeSingle();
+
+        let tmdbData = null;
+        if (!existingMovie?.tmdb_id && !enrichedTitles.has(cleanTitle)) {
+          tmdbData = await fetchTMDBDetails(cleanTitle);
+          enrichedTitles.add(cleanTitle);
+        }
+
+        const posterUrl = movie.PostImage
+          ? movie.PostImage.startsWith("http")
+            ? movie.PostImage
+            : `https://www.ranjanacineplex.com/images/cinema/movies/poster/${movie.PostImage}`
+          : null;
 
         const { data: movieRecord, error: mError } = await supabase
           .from("movies")
           .upsert(
             {
               title: cleanTitle,
-              poster_url: movie.MediaPath_src
-                ? `https://www.ranjanacineplex.com${movie.MediaPath_src}`
-                : tmdbData?.poster_url || null,
+              // Keep a richer TMDB poster once the movie has been enriched.
+              ...(existingMovie?.details_source === "TMDB" && existingMovie?.tmdb_id
+                ? {}
+                : { poster_url: posterUrl || tmdbData?.poster_url || null }),
               genre: movie.Genre || tmdbData?.genre || null,
-              duration: tmdbData?.duration || null,
-              director: tmdbData?.director || null,
-              cast: tmdbData?.cast || null,
-              synopsis: tmdbData?.synopsis || null,
-              rating: tmdbData?.rating || null,
-              tmdb_id: tmdbData?.tmdb_id || null
+              duration: formatDuration(movie.Duration) || tmdbData?.duration || null,
+              release_date: tmdbData?.release_date || movie.ReleaseDate || null,
+              ...(tmdbData
+                ? {
+                    tmdb_id: tmdbData.tmdb_id,
+                    director: tmdbData.director || null,
+                    cast: tmdbData.cast || null,
+                    synopsis: tmdbData.synopsis || null,
+                    rating: tmdbData.rating || null,
+                    details_source: "TMDB",
+                  }
+                : {}),
             },
             { onConflict: "title" }
           )
@@ -116,17 +162,16 @@ export default async function handler(req, res) {
           continue;
         }
 
-        const locationName = "Ranjana Hall";
-
         let cinemaMatch = allCinemas.find((dbCine) => {
           const dbNameClean = dbCine.mall_name?.toLowerCase().trim() || "";
           return (
-            dbNameClean.includes("ranjana hall") ||
+            dbNameClean.includes("ranjana") ||
             dbCine.chain_name === "Ranjana Cineplex"
           );
         });
 
         if (!cinemaMatch) {
+          const locationName = "Ranjana Cineplex";
           console.log(`✨ Creating missing cinema in DB: "${locationName}"`);
           const { data: newCinema, error: createErr } = await supabase
             .from("cinemas")
@@ -140,68 +185,37 @@ export default async function handler(req, res) {
           if (createErr || !newCinema) {
             console.error(`❌ Failed to auto-create cinema "${locationName}":`, createErr?.message);
             continue;
-          } else {
-            console.log(`✅ Successfully created cinema: "${newCinema.mall_name}"`);
-            cinemaMatch = newCinema;
-            allCinemas.push(newCinema);
           }
+          cinemaMatch = newCinema;
+          allCinemas.push(newCinema);
         }
 
-        const showInfo = movie.ShowInfo || [];
+        const showDateIso = movie.ShowDate || iso;
+        const showDateObj = new Date(`${showDateIso}T00:00:00`);
+        const dayOfWeek = showDateObj.getDay();
 
-        for (const show of showInfo) {
-          const timeStr = show.StartTime;
-          let [hours, minutes] = timeStr.split(":");
-          hours = hours.padStart(2, "0");
-          minutes = minutes.padStart(2, "0");
-          const hourInt = parseInt(hours, 10);
+        for (const screen of movie.ShowScreens || []) {
+          for (const show of screen.Shows || []) {
+            const time24 = convertTime12to24(show.StartTime);
+            if (!time24) continue;
 
-          const formattedStartTime = `${isoDate}T${hours}:${minutes}:00`;
+            const hourInt = parseInt(time24.split(":")[0], 10);
+            const bookingUrl = `https://www.ranjanacineplex.com/showdetail/${show.ShowID}`;
 
-          // Booking URL
-          let bookingUrl = `https://www.ranjanacineplex.com/booking.aspx/movieid/${movie.MovieID}/showid/${show.ShowID}`;
-          if (show.ShowTime_href && show.ShowTime_href !== "#") {
-            if (show.ShowTime_href.startsWith("//")) {
-              bookingUrl = `https://www.ranjanacineplex.com${show.ShowTime_href}`;
-            } else if (show.ShowTime_href.startsWith("/")) {
-              bookingUrl = `https://www.ranjanacineplex.com${show.ShowTime_href}`;
+            const { error: sError } = await supabase.from("showtimes").upsert(
+              {
+                movie_id: movieRecord.id,
+                cinema_id: cinemaMatch.id,
+                start_time: `${showDateIso}T${time24}`,
+                price: getTicketPrice(dayOfWeek, hourInt),
+                booking_url: bookingUrl,
+              },
+              { onConflict: "movie_id, cinema_id, start_time" }
+            );
+
+            if (sError) {
+              console.error(`❌ DB Error for ${cleanTitle}:`, sError.message);
             }
-          }
-
-          // Ticket pricing
-          const showDateObj = new Date(isoDate);
-          const dayOfWeek = showDateObj.getDay(); // 0=Sun,...6=Sat
-          const isMorning = hourInt < 11;
-
-          // Wed(3)/Thu(4): all day 175
-          // Weekends: Fri(5), Sat(6), Sun(0) — morning 200, regular 400
-          // Weekdays: Mon(1), Tue(2) — morning 150, regular 300
-          const isOfferDay = dayOfWeek === 3 || dayOfWeek === 4;
-          const isWeekend = dayOfWeek === 0 || dayOfWeek === 5 || dayOfWeek === 6;
-
-          let ticketPrice = null;
-          if (isOfferDay) {
-            ticketPrice = 175;
-          } else if (isWeekend) {
-            ticketPrice = isMorning ? 200 : 400;
-          } else {
-            // Weekdays (Mon, Tue)
-            ticketPrice = isMorning ? 150 : 300;
-          }
-
-          const { error: sError } = await supabase.from("showtimes").upsert(
-            {
-              movie_id: movieRecord.id,
-              cinema_id: cinemaMatch.id,
-              start_time: formattedStartTime,
-              price: ticketPrice,
-              booking_url: bookingUrl,
-            },
-            { onConflict: "movie_id, cinema_id, start_time" }
-          );
-
-          if (sError) {
-            console.error(`❌ DB Error for ${cleanTitle}:`, sError.message);
           }
         }
       }
@@ -214,6 +228,6 @@ export default async function handler(req, res) {
   } catch (error) {
     console.error("💥 Critical Scraper Error:", error.message);
     await sendAlert(`Critical error in ranjana.js: ${error.message}`);
-    return res.status(200).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 }
