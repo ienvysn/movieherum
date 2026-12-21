@@ -1,5 +1,3 @@
-import { chromium } from "playwright-extra";
-import stealth from "puppeteer-extra-plugin-stealth";
 import { createClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
 import path from "path";
@@ -9,10 +7,8 @@ import { fetchTMDBDetails } from "../lib/tmdb.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-dotenv.config({ path: path.join(__dirname, "..", ".env.local") });
-dotenv.config({ path: path.join(__dirname, "..", ".env") });
-
-chromium.use(stealth());
+dotenv.config({ path: path.join(__dirname, "..", ".env.local"), quiet: true });
+dotenv.config({ path: path.join(__dirname, "..", ".env"), quiet: true });
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY;
@@ -28,6 +24,8 @@ const QFX_WEB = "https://www.qfxcinemas.com";
 const QFX_API = "https://web-api.qfxcinemas.com";
 const CITY_ID = 29790; // Kathmandu
 const DAYS_TO_SCRAPE = 4;
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
 function normalizeTitle(title) {
   if (!title) return "";
@@ -40,8 +38,28 @@ function normalizeTitle(title) {
     .trim();
 }
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+function normalizeCinemaName(name) {
+  return String(name || "")
+    .replace(/qfx/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function dateOnly(value) {
+  if (!value) return null;
+  const match = String(value).trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : null;
+}
+
+function formatDuration(minutes) {
+  const value = Number(minutes);
+  if (!value || Number.isNaN(value)) return null;
+  const hours = Math.floor(value / 60);
+  const mins = value % 60;
+  if (hours > 0 && mins > 0) return `${hours}h ${mins}min`;
+  if (hours > 0) return `${hours}h`;
+  return `${mins}min`;
 }
 
 function getTargetDates(days) {
@@ -57,153 +75,145 @@ function getTargetDates(days) {
   return dates;
 }
 
-async function selectKathmandu(page) {
+async function readText(url) {
+  const res = await fetch(url, {
+    headers: { "user-agent": USER_AGENT, accept: "*/*" },
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!res.ok) throw new Error(`Request failed (${res.status}) for ${url}`);
+  return res.text();
+}
+
+// QFX ships a public API token in its frontend bundle. Read it on every run so
+// token rotations don't require a code change. An explicit env var wins.
+async function getApiToken() {
+  if (process.env.QFX_API_TOKEN) return process.env.QFX_API_TOKEN;
+
+  const html = await readText(`${QFX_WEB}/`);
+  const bundleMatch = html.match(/<script[^>]+src="([^"]+\.js)"/i);
+  if (!bundleMatch) throw new Error("Could not find the QFX frontend bundle");
+
+  const bundleUrl = new URL(bundleMatch[1], QFX_WEB).toString();
+  const bundle = await readText(bundleUrl);
+  const tokenMatch = bundle.match(/TOKEN\s*=\s*["'](eyJ[A-Za-z0-9_.-]+)["']/);
+  if (!tokenMatch) throw new Error("Could not extract the QFX API token");
+
+  return tokenMatch[1];
+}
+
+async function apiGet(urlPath, token) {
+  const res = await fetch(`${QFX_API}${urlPath}`, {
+    headers: {
+      accept: "application/json",
+      authorization: token,
+      origin: QFX_WEB,
+      referer: `${QFX_WEB}/`,
+      "user-agent": USER_AGENT,
+    },
+    signal: AbortSignal.timeout(60000),
+  });
+
+  const text = await res.text();
+  let data = null;
   try {
-    const kathmanduBtn = page.locator("button.tile", { hasText: /Kathmandu/i });
-    await kathmanduBtn.waitFor({ timeout: 8000 });
-    if (await kathmanduBtn.isVisible()) {
-      console.log("🏙️  Selecting city: Kathmandu...");
-      await kathmanduBtn.click();
-      await page.waitForTimeout(1500);
-    }
+    data = JSON.parse(text);
   } catch {
-    // Modal may not appear; that's fine.
+    throw new Error(`QFX API returned non-JSON (${res.status}): ${text.slice(0, 120)}`);
   }
+  if (!res.ok || data?.status === false) {
+    throw new Error(`QFX API error (${res.status}): ${data?.message || "unknown error"}`);
+  }
+  return data;
 }
 
-async function captureAuthToken(page, timeoutMs = 20000) {
-  let token = null;
-  const handler = (req) => {
-    try {
-      const h = req.headers();
-      if (h["authorization"] && req.url().includes("qfxcinemas.com")) {
-        token = h["authorization"];
-      }
-    } catch {}
-  };
-  page.on("request", handler);
-  const start = Date.now();
-  while (!token && Date.now() - start < timeoutMs) {
-    await sleep(500);
-  }
-  page.off("request", handler);
-  return token;
+async function fetchMovieList(token, startDate) {
+  const params = new URLSearchParams({ city_id: String(CITY_ID), start_date: startDate });
+  const data = await apiGet(`/api/v3/external/available-movie-shows/?${params}`, token);
+  const movies = Array.isArray(data?.Records) ? data.Records : [];
+  return { movies, dates: Array.isArray(data?.Dates) ? data.Dates : [] };
 }
 
-async function apiGet(page, urlPath, token) {
-  // Fetch INSIDE the browser page so requests use Chromium's TLS fingerprint and
-  // Cloudflare clearance — Node-level requests get CF-blocked even with cookies.
-  const result = await page.evaluate(
-    async ({ fullUrl, token }) => {
-      try {
-        const headers = { accept: "application/json" };
-        if (token) headers["authorization"] = token;
-        const res = await fetch(fullUrl, { method: "GET", headers });
-        const status = res.status;
-        const text = await res.text();
-        let data = null;
-        try {
-          data = JSON.parse(text);
-        } catch {
-          return { ok: false, status, error: `Non-JSON response: ${text.slice(0, 120)}` };
-        }
-        if (!res.ok) return { ok: false, status, error: data };
-        return { ok: true, status, data };
-      } catch (e) {
-        return { ok: false, status: 0, error: e.message };
-      }
-    },
-    { fullUrl: `${QFX_API}${urlPath}`, token }
+function parseStartTime(show, fallbackDate) {
+  const date = dateOnly(show?.ss_start_date || show?.ss_start_actual_date || fallbackDate);
+  const match = String(show?.ss_start_show_time || show?.showTime || "")
+    .trim()
+    .match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (!date || !match) return null;
+  return `${date}T${String(match[1]).padStart(2, "0")}:${match[2]}:00`;
+}
+
+function getPrice(show) {
+  const pricing = Array.isArray(show?.schedulePricing) ? show.schedulePricing : [];
+  const prices = pricing
+    .map((p) => Number(p?.rc_total_amount))
+    .filter((p) => Number.isFinite(p) && p > 0);
+  return prices.length > 0 ? Math.min(...prices) : null;
+}
+
+function getBookingUrl(movieId, show) {
+  const parts = [show?.ss_id, show?.screen_id, show?.md_id, movieId].filter(
+    (part) => part !== null && part !== undefined && part !== ""
   );
-  return result;
+  if (parts.length === 4) {
+    return `${QFX_WEB}/now-showing-single-show-booking/${parts.join("/")}`;
+  }
+  return `${QFX_WEB}/now-showing-booking/${movieId}/${show?.content_lang_id || 1}`;
 }
 
-async function apiPost(page, urlPath, token, payload) {
-  const result = await page.evaluate(
-    async ({ fullUrl, token, payload }) => {
-      try {
-        const headers = { accept: "application/json", "content-type": "application/json" };
-        if (token) headers["authorization"] = token;
-        const res = await fetch(fullUrl, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
+function extractShowtimes(movie, targetDates) {
+  const result = [];
+  for (const screen of Array.isArray(movie?.screens) ? movie.screens : []) {
+    const apiCineName = String(screen?.cinema_name || "").trim();
+    if (!apiCineName) continue;
+
+    for (const dateGroup of Array.isArray(screen?.shows) ? screen.shows : []) {
+      const date = dateOnly(dateGroup?.date);
+      if (!date || !targetDates.includes(date)) continue;
+
+      for (const show of Array.isArray(dateGroup?.shows) ? dateGroup.shows : []) {
+        if (show?.isInPast === true) continue;
+        const startTime = parseStartTime(show, date);
+        if (!startTime) continue;
+
+        result.push({
+          apiCineName,
+          startTime,
+          price: getPrice(show),
+          bookingUrl: getBookingUrl(movie.movie_id, show),
         });
-        const status = res.status;
-        const text = await res.text();
-        let data = null;
-        try {
-          data = JSON.parse(text);
-        } catch {
-          return { ok: false, status, error: `Non-JSON response: ${text.slice(0, 120)}` };
-        }
-        if (!res.ok) return { ok: false, status, error: data };
-        return { ok: true, status, data };
-      } catch (e) {
-        return { ok: false, status: 0, error: e.message };
       }
-    },
-    { fullUrl: `${QFX_API}${urlPath}`, token, payload }
-  );
+    }
+  }
   return result;
 }
 
-async function fetchMovieList(page, token) {
-  // Try admin quick-book-list first, then external quick-book.
-  const r1 = await apiGet(page, "/api/cinema/admin/quick-book-list", token);
-  if (r1.ok) {
-    const movies = r1.data?.movies || r1.data?.data || [];
-    if (Array.isArray(movies) && movies.length > 0) return { movies, source: "admin/quick-book-list" };
-  } else {
-    console.log(`⚠️  quick-book-list failed (${r1.status}). Trying external/quick-book...`);
-  }
+function getQfxMetadata(movie) {
+  const content = Array.isArray(movie?.movie_content)
+    ? movie.movie_content.find((c) => c?.content_lang_id === 1) || movie.movie_content[0] || {}
+    : {};
 
-  const r2 = await apiPost(page, "/api/external/quick-book", token, {});
-  if (r2.ok) {
-    const movies = r2.data?.movies || r2.data?.data || [];
-    if (Array.isArray(movies) && movies.length > 0) return { movies, source: "external/quick-book" };
-  } else {
-    console.log(`⚠️  external/quick-book failed (${r2.status}).`);
-  }
+  const genres = Array.isArray(movie?.genres)
+    ? movie.genres.map((g) => g?.g_name).filter(Boolean).join(", ")
+    : "";
 
-  return { movies: [], source: null };
-}
+  const cast = Array.isArray(movie?.cast_crew)
+    ? movie.cast_crew.map((c) => c?.cast_name).filter(Boolean).join(", ")
+    : "";
 
-function extractRecords(detailData) {
-  if (!detailData) return [];
-  if (Array.isArray(detailData?.Records)) return detailData.Records;
-  if (Array.isArray(detailData?.Records?.data)) return detailData.Records.data;
-  if (Array.isArray(detailData?.data)) return detailData.data;
-  return [];
-}
-
-function parseStartTime(record, fallbackDate) {
-  // Expected: ss_start_date = "YYYY-MM-DD", ss_start_show_time = "HH:MM" (or HH:MM:SS)
-  const date = record.ss_start_date || fallbackDate;
-  let time = record.ss_start_show_time || record.showTime || null;
-  if (!date || !time) return null;
-  time = String(time).trim();
-  // Normalize to HH:MM:SS
-  if (/^\d{2}:\d{2}$/.test(time)) time = `${time}:00`;
-  if (!/^\d{2}:\d{2}:\d{2}$/.test(time)) return null;
-  return `${date}T${time}`;
+  return {
+    poster_url: content.artwork || movie?.original_artwork || null,
+    synopsis: content.mc_plot || content.mc_plot_short || movie?.synopsis || null,
+    duration: formatDuration(movie?.runtime ?? movie?.mrrdr_runtime),
+    genre: genres || null,
+    cast: cast || null,
+    // QFX "rating" is a certificate (PG/U/Adult), while DB rating is numeric.
+    release_date: dateOnly(movie?.mrrdr_release_date || movie?.original_release_date),
+  };
 }
 
 async function scrapeQFX() {
-  console.log("🚀 Starting QFX Scrape (Playwright, browser-context)...");
-  const executablePath = process.env.PLAYWRIGHT_CHROMIUM_PATH || undefined;
-  // channel: "chromium" uses full Chromium (installed by `playwright install chromium`)
-  // instead of chrome-headless-shell, which is not installed in all environments.
-  const browser = await chromium.launch({
-    headless: true,
-    ...(executablePath ? { executablePath } : { channel: "chromium" }),
-  });
-  const context = await browser.newContext({
-    userAgent:
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    locale: "en-US",
-  });
-  const page = await context.newPage();
+  console.log("🚀 Starting QFX Scrape (v3 API)...");
+  const targetDates = getTargetDates(DAYS_TO_SCRAPE);
 
   const stats = {
     moviesFound: 0,
@@ -217,32 +227,16 @@ async function scrapeQFX() {
   let fatalError = null;
 
   try {
-    console.log("🌐 Opening QFX site to establish session...");
-    // Start listening for token before navigation.
-    const tokenPromise = captureAuthToken(page, 25000);
+    console.log("🔑 Resolving QFX API token...");
+    const token = await getApiToken();
+    console.log(`✅ Using QFX API token (${token.slice(0, 16)}...)`);
 
-    await page.goto(QFX_WEB, { waitUntil: "domcontentloaded", timeout: 60000 });
-    await selectKathmandu(page);
-
-    // Give the SPA a moment to fire its API calls.
-    let authToken = await tokenPromise;
-    if (!authToken) {
-      // One more short wait in case modal interaction delayed calls.
-      authToken = await captureAuthToken(page, 8000);
+    console.log("📡 Fetching movie list and showtimes via QFX v3 API...");
+    const { movies, dates } = await fetchMovieList(token, targetDates[0]);
+    if (movies.length === 0) {
+      throw new Error("No movies returned from QFX v3 API (API change or upstream outage).");
     }
-
-    if (!authToken) {
-      console.warn("⚠️  No auth token captured from browser traffic. Will attempt requests without it (may fail).");
-    } else {
-      console.log(`✅ Captured auth token (${authToken.slice(0, 16)}...)`);
-    }
-
-    console.log("📡 Fetching movie list via browser context...");
-    const { movies, source } = await fetchMovieList(page, authToken);
-    if (!movies || movies.length === 0) {
-      throw new Error("No movies returned from QFX API (Cloudflare block or API change).");
-    }
-    console.log(`🎬 Found ${movies.length} movies (source: ${source}).`);
+    console.log(`🎬 Found ${movies.length} movies. API dates: ${dates.slice(0, 5).join(", ")}...`);
 
     // Dedupe by movie_id
     const uniqueMovies = Array.from(new Map(movies.map((m) => [m.movie_id, m])).values());
@@ -257,11 +251,15 @@ async function scrapeQFX() {
       throw new Error(`Could not load cinemas from DB: ${cineError?.message}`);
     }
 
-    const targetDates = getTargetDates(DAYS_TO_SCRAPE);
     console.log(`📅 Dates: ${targetDates.join(", ")}`);
 
     for (const movie of uniqueMovies) {
-      const rawTitle = movie.movie_title || movie.title || "";
+      const rawTitle =
+        movie.original_movie_title ||
+        movie.movie_content?.[0]?.mc_title ||
+        movie.movie_title ||
+        movie.title ||
+        "";
       const cleanTitle = normalizeTitle(rawTitle);
       if (!cleanTitle) {
         console.log("⏩ Skipping movie with empty title.");
@@ -272,11 +270,14 @@ async function scrapeQFX() {
       try {
         console.log(`\n🔍 Processing: ${rawTitle} -> ${cleanTitle} (id: ${movie.movie_id})`);
 
-        // TMDB metadata (best-effort). No per-movie QFX page scrape (fragile).
+        const showtimes = extractShowtimes(movie, targetDates);
+        console.log(`   🕒 ${showtimes.length} showtimes in the target date range`);
+
+        // TMDB metadata (best-effort). QFX fields fill any gaps.
         let tmdbData = null;
         try {
           tmdbData = await fetchTMDBDetails(cleanTitle);
-          if (tmdbData) console.log(`   ✅ TMDB metadata found (${tmdbData.details_source || "TMDB"})`);
+          if (tmdbData) console.log("   ✅ TMDB metadata found");
           else console.log("   ℹ️  No TMDB metadata; using QFX fields only.");
         } catch (e) {
           console.log(`   ⚠️  TMDB lookup failed: ${e.message}`);
@@ -285,28 +286,21 @@ async function scrapeQFX() {
         // Preserve existing non-empty metadata.
         const { data: existingMovie } = await supabase
           .from("movies")
-          .select("poster_url, synopsis, duration, genre, director, cast, rating, release_date, tmdb_id, details_source")
+          .select("poster_url, synopsis, duration, genre, director, cast, rating, release_date, tmdb_id")
           .eq("title", cleanTitle)
           .maybeSingle();
 
-        const posterFromQfx =
-          movie.MovieContent?.[0]?.artwork ||
-          movie.poster_url ||
-          movie.thumbnail ||
-          null;
-        const synopsisFromQfx = movie.MovieContent?.[0]?.mc_plot || movie.synopsis || null;
-
+        const qfxData = getQfxMetadata(movie);
         const merged = {
-          poster_url: posterFromQfx || tmdbData?.poster_url || existingMovie?.poster_url || null,
-          synopsis: tmdbData?.synopsis || synopsisFromQfx || existingMovie?.synopsis || null,
-          duration: tmdbData?.duration || existingMovie?.duration || null,
-          genre: tmdbData?.genre || existingMovie?.genre || null,
+          poster_url: tmdbData?.poster_url || qfxData.poster_url || existingMovie?.poster_url || null,
+          synopsis: tmdbData?.synopsis || qfxData.synopsis || existingMovie?.synopsis || null,
+          duration: tmdbData?.duration || qfxData.duration || existingMovie?.duration || null,
+          genre: tmdbData?.genre || qfxData.genre || existingMovie?.genre || null,
           director: tmdbData?.director || existingMovie?.director || null,
-          cast: tmdbData?.cast || existingMovie?.cast || null,
+          cast: tmdbData?.cast || qfxData.cast || existingMovie?.cast || null,
           rating: tmdbData?.rating ?? existingMovie?.rating ?? null,
-          release_date: tmdbData?.release_date || existingMovie?.release_date || null,
+          release_date: tmdbData?.release_date || qfxData.release_date || existingMovie?.release_date || null,
           tmdb_id: tmdbData?.tmdb_id ?? (existingMovie?.tmdb_id ?? null),
-          details_source: tmdbData?.details_source || existingMovie?.details_source || null,
         };
 
         const { data: movieRecord, error: mError } = await supabase
@@ -322,111 +316,50 @@ async function scrapeQFX() {
         }
         stats.moviesUpserted++;
 
-        // Showtimes per date
-        for (const targetDate of targetDates) {
+        for (const show of showtimes) {
           try {
-            const detail = await apiGet(
-              page,
-              `/api/cinema/admin/movie-confirmed-list/${movie.movie_id}?fromDate=${targetDate}&city_id=${CITY_ID}`,
-              authToken
-            );
-            if (!detail.ok) {
-              // Not fatal per-date; some movies may have no shows on a date.
-              console.log(`   ⏭️  ${targetDate}: no detail (${detail.status})`);
-              continue;
-            }
+            const cleanApiName = normalizeCinemaName(show.apiCineName);
+            let cinemaMatch = allCinemas.find((c) => {
+              const dbName = normalizeCinemaName(c.mall_name);
+              return dbName && (dbName === cleanApiName || dbName.includes(cleanApiName) || cleanApiName.includes(dbName));
+            });
 
-            const records = extractRecords(detail.data);
-            if (records.length === 0) continue;
-
-            for (const record of records) {
-              try {
-                const apiCineName = (record.cine_name || record.cinema_name || "").trim();
-                if (!apiCineName) continue;
-
-                const cleanApiName = apiCineName.replace(/QFX/gi, "").trim().toLowerCase();
-                let cinemaMatch = allCinemas.find((c) => {
-                  const db = (c.mall_name || "").toLowerCase().trim();
-                  return db.includes(cleanApiName) || cleanApiName.includes(db);
-                });
-
-                if (!cinemaMatch) {
-                  console.log(`   ✨ Creating missing cinema: ${apiCineName}`);
-                  const { data: newCine, error: cErr } = await supabase
-                    .from("cinemas")
-                    .insert({ mall_name: apiCineName, chain_name: "QFX" })
-                    .select()
-                    .single();
-                  if (cErr || !newCine) {
-                    console.log(`   ⚠️  Could not create cinema ${apiCineName}: ${cErr?.message}`);
-                    continue;
-                  }
-                  cinemaMatch = newCine;
-                  allCinemas.push(newCine);
-                  stats.cinemasCreated++;
-                }
-
-                // Two possible shapes: record has ShowTimeArray/CinemaDateArray (old API route style)
-                // OR record is a flat showtime row (script style with ss_start_show_time).
-                if (Array.isArray(record.CinemaDateArray)) {
-                  for (const dateObj of record.CinemaDateArray) {
-                    const dateStr = dateObj.showDate || targetDate;
-                    for (const st of dateObj.ShowTimeArray || []) {
-                      const startTime = `${dateStr}T${st.showTime}`;
-                      const bookingUrl = st.showId
-                        ? `${QFX_WEB}/show-times?showId=${st.showId}`
-                        : `${QFX_WEB}/now-showing-booking/${movie.movie_id}/1`;
-                      const { error: sError } = await supabase.from("showtimes").upsert(
-                        {
-                          movie_id: movieRecord.id,
-                          cinema_id: cinemaMatch.id,
-                          start_time: startTime,
-                          price: st.price ?? null,
-                          booking_url: bookingUrl,
-                        },
-                        { onConflict: "movie_id, cinema_id, start_time" }
-                      );
-                      if (sError) {
-                        console.error(`   ❌ Showtime upsert error: ${sError.message}`);
-                        stats.showtimeErrors++;
-                      } else {
-                        stats.showtimesUpserted++;
-                      }
-                    }
-                  }
-                } else {
-                  const startTime = parseStartTime(record, targetDate);
-                  if (!startTime) continue;
-
-                  const bookingUrl = record.showId
-                    ? `${QFX_WEB}/show-times?showId=${record.showId}`
-                    : `${QFX_WEB}/now-showing-booking/${movie.movie_id}/1`;
-
-                  const { error: sError } = await supabase.from("showtimes").upsert(
-                    {
-                      movie_id: movieRecord.id,
-                      cinema_id: cinemaMatch.id,
-                      start_time: startTime,
-                      price: record.price ?? null, // best-effort; no per-show seat-layout (fragile)
-                      booking_url: bookingUrl,
-                    },
-                    { onConflict: "movie_id, cinema_id, start_time" }
-                  );
-
-                  if (sError) {
-                    console.error(`   ❌ Showtime upsert error: ${sError.message}`);
-                    stats.showtimeErrors++;
-                  } else {
-                    stats.showtimesUpserted++;
-                  }
-                }
-              } catch (recErr) {
-                console.error(`   ⚠️  Record error: ${recErr.message}`);
-                stats.showtimeErrors++;
+            if (!cinemaMatch) {
+              console.log(`   ✨ Creating missing cinema: ${show.apiCineName}`);
+              const { data: newCine, error: cErr } = await supabase
+                .from("cinemas")
+                .insert({ mall_name: show.apiCineName, chain_name: "QFX" })
+                .select()
+                .single();
+              if (cErr || !newCine) {
+                console.log(`   ⚠️  Could not create cinema ${show.apiCineName}: ${cErr?.message}`);
+                continue;
               }
+              cinemaMatch = newCine;
+              allCinemas.push(newCine);
+              stats.cinemasCreated++;
             }
-          } catch (dateErr) {
-            console.log(`   ⚠️  ${targetDate} fetch error: ${dateErr.message}`);
+
+            const { error: sError } = await supabase.from("showtimes").upsert(
+              {
+                movie_id: movieRecord.id,
+                cinema_id: cinemaMatch.id,
+                start_time: show.startTime,
+                price: show.price,
+                booking_url: show.bookingUrl,
+              },
+              { onConflict: "movie_id, cinema_id, start_time" }
+            );
+
+            if (sError) {
+              console.error(`   ❌ Showtime upsert error: ${sError.message}`);
+              stats.showtimeErrors++;
+            } else {
+              stats.showtimesUpserted++;
+            }
+          } catch (recErr) {
+            console.error(`   ⚠️  Showtime error: ${recErr.message}`);
+            stats.showtimeErrors++;
           }
         }
       } catch (movieErr) {
@@ -437,8 +370,6 @@ async function scrapeQFX() {
   } catch (err) {
     fatalError = err;
     console.error("💥 Fatal QFX scrape error:", err.message);
-  } finally {
-    await browser.close();
   }
 
   console.log("\n📊 QFX Scrape summary:");

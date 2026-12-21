@@ -21,9 +21,6 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
-      - name: Install Playwright Browser (for QFX)
-        run: npx playwright install --with-deps chromium
-
       - name: Build + Start Next.js (Background)
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
@@ -65,16 +62,17 @@ jobs:
 
           echo "All scraping tasks have completed successfully!"
 
-      # QFX is behind Cloudflare; the Playwright-based script is used instead of
-      # the HTTP API route. It runs isolated so a QFX failure never breaks others.
-      - name: Run QFX Scraper (Playwright, isolated)
+      # QFX uses a v3 API with a token published in its frontend bundle. The
+      # script reads that token at runtime and runs isolated from the other scrapers.
+      - name: Run QFX Scraper (v3 API, isolated)
         continue-on-error: true
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          QFX_API_TOKEN: ${{ secrets.QFX_API_TOKEN }}
         run: |
-          echo "Starting QFX Scraper (Playwright)..."
+          echo "Starting QFX Scraper (v3 API)..."
           node scripts/scrape-qfx.mjs
 
       - name: Display Server Logs on Failure

@@ -2,6 +2,7 @@
   "name": "cinemax-aggregator",
   "version": "1.0.0",
   "main": "index.js",
+  "type": "module",
   "directories": {
     "lib": "lib"
   },
