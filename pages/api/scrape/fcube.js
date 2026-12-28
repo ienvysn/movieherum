@@ -114,6 +114,10 @@ export default async function handler(req, res) {
         const genre = genreRow || null;
 
         const cleanTitle = normalizeTitle(titleRaw);
+        if (!cleanTitle) {
+          console.log("⏩ Skipping FCube movie with empty title:", titleRaw);
+          continue;
+        }
 
         // Map to DB Movie
         const { data: movieRecord, error: mError } = await supabase

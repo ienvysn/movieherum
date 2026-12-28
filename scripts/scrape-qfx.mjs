@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
 import { fetchTMDBDetails } from "../lib/tmdb.js";
+import { normalizeTitle } from "../lib/utils/normalize.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,16 +28,7 @@ const DAYS_TO_SCRAPE = 4;
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
 
-function normalizeTitle(title) {
-  if (!title) return "";
-  return title
-    .toLowerCase()
-    .replace(/\(.*\)/g, "")
-    .replace(/ - .*/g, "")
-    .replace(/[^a-z0-9\s]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+
 
 function normalizeCinemaName(name) {
   return String(name || "")

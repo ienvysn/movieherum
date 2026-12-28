@@ -67,6 +67,10 @@ export default async function handler(req, res) {
 
       for (const movie of data) {
         const cleanTitle = normalizeTitle(movie.Movie);
+        if (!cleanTitle) {
+          console.log("⏩ Skipping One Cinemas movie with empty title:", movie?.Movie);
+          continue;
+        }
 
         const { data: movieRecord, error: mError } = await supabase
           .from("movies")

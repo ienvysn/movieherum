@@ -76,6 +76,10 @@ export default async function handler(req, res) {
           const locationName = show.location_name ? show.location_name.trim() : "iNi Cinemas";
           const rawMovieTitle = show.movie.title;
           const cleanTitle = normalizeTitle(rawMovieTitle);
+          if (!cleanTitle) {
+            console.log("⏩ Skipping INI show with empty title:", rawMovieTitle);
+            continue;
+          }
 
           // Movie details mapping
           const posterUrl = show.movie.movie_poster || show.movie.movie_banner || null;
