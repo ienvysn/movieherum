@@ -2,7 +2,7 @@ import { useState, useMemo, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import MovieCard from '../components/MovieCard';
 import { Search } from 'lucide-react';
-import { format, addDays, startOfDay } from 'date-fns';
+import { addNepalDays, formatNepalDate, getNepalDateKey } from '../lib/utils/nepalTime';
 
 
 export async function getStaticProps() {
@@ -17,7 +17,7 @@ export async function getStaticProps() {
     return { props: { initialMovies: [] }, revalidate: 60 };
   }
 
-  const today = new Date().toISOString().split('T')[0];
+  const today = getNepalDateKey();
   const { data: showtimes } = await supabase
     .from('showtimes')
     .select('movie_id, cinema_id, price, start_time')
@@ -74,7 +74,7 @@ export default function Home({ initialMovies }) {
         .from('movies')
         .select('id, duration, genre, poster_url, synopsis, director, cast, rating');
 
-      const todayDate = new Date().toISOString().split('T')[0];
+      const todayDate = getNepalDateKey();
       const { data: freshShowtimes } = await supabase
         .from('showtimes')
         .select('movie_id, cinema_id, price, start_time')
@@ -118,8 +118,8 @@ export default function Home({ initialMovies }) {
   }, []);
 
   const filterDates = useMemo(() => {
-    const today = startOfDay(new Date());
-    return [0, 1, 2, 3].map(offset => addDays(today, offset));
+    const today = getNepalDateKey();
+    return [0, 1, 2, 3].map(offset => addNepalDays(today, offset));
   }, []);
 
   const [selectedDate, setSelectedDate] = useState(filterDates[0]);
@@ -130,8 +130,7 @@ export default function Home({ initialMovies }) {
       if (!matchesSearch) return false;
 
       // Ensure movie is available on selected date
-      const dateStr = format(selectedDate, 'yyyy-MM-dd');
-      return movie.availableDates && movie.availableDates.includes(dateStr);
+      return movie.availableDates && movie.availableDates.includes(selectedDate);
     });
 
     return results;
@@ -158,14 +157,15 @@ export default function Home({ initialMovies }) {
 
           <div className="date-filters mt-4 flex gap-3 overflow-x-auto pb-2">
             {filterDates.map(date => {
-              const isActive = selectedDate.getTime() === date.getTime();
+              const isActive = selectedDate === date;
               return (
                 <button
-                  key={date.toISOString()}
+                  key={date}
                   className={`chip date-chip ${isActive ? 'active' : ''}`}
                   onClick={() => setSelectedDate(date)}
                 >
-                  {format(date, 'MMM d, EEE')}
+                  {formatNepalDate(date, { month: 'short', day: 'numeric' })},{' '}
+                  {formatNepalDate(date, { weekday: 'short' })}
                 </button>
               );
             })}

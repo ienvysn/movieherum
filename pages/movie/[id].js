@@ -1,11 +1,16 @@
 import { useState, useMemo, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
-import { format, parseISO, isSameDay, addDays, startOfDay } from 'date-fns';
 import { ArrowLeft, MapPin, Clock, Calendar, Users, ChevronDown, ChevronUp, Star } from 'lucide-react';
 import Link from 'next/link';
 import Head from 'next/head';
 import { useRouter } from 'next/router';
 import ShowtimeCard from '../../components/ShowtimeCard';
+import {
+  addNepalDays,
+  formatNepalDate,
+  getNepalDateKey,
+  parseNepalShowtime,
+} from '../../lib/utils/nepalTime';
 
 export default function MovieDetail() {
   const router = useRouter();
@@ -57,8 +62,8 @@ export default function MovieDetail() {
   }, [id, router]);
   // Generate the next 4 days for filtering
   const filterDates = useMemo(() => {
-    const today = startOfDay(new Date());
-    return [0, 1, 2, 3].map(offset => addDays(today, offset));
+    const today = getNepalDateKey();
+    return [0, 1, 2, 3].map(offset => addNepalDays(today, offset));
   }, []);
 
   const [selectedDate, setSelectedDate] = useState(filterDates[0]);
@@ -66,12 +71,13 @@ export default function MovieDetail() {
   // Group showtimes by chain, then by mall for the selected date
   const groupedByChain = useMemo(() => {
     const now = new Date();
+    const today = getNepalDateKey(now);
     const filteredShowtimes = showtimes.filter(s => {
-      const stDate = parseISO(s.start_time);
-      if (!isSameDay(stDate, selectedDate)) return false;
+      const stDate = parseNepalShowtime(s.start_time);
+      if (getNepalDateKey(stDate) !== selectedDate) return false;
       
       // If the selected date is today, filter out past showtimes
-      if (isSameDay(selectedDate, now) && stDate < now) {
+      if (selectedDate === today && stDate < now) {
         return false;
       }
       return true;
@@ -101,7 +107,9 @@ export default function MovieDetail() {
     Object.values(chains).forEach(chain => {
       const mallsArray = Object.values(chain.malls);
       mallsArray.forEach(mall => {
-        mall.showtimes.sort((a, b) => new Date(a.start_time) - new Date(b.start_time));
+        mall.showtimes.sort(
+          (a, b) => parseNepalShowtime(a.start_time) - parseNepalShowtime(b.start_time)
+        );
       });
       // Sort malls alphabetically
       chain.mallsList = mallsArray.sort((a, b) => a.name.localeCompare(b.name));
@@ -258,15 +266,15 @@ export default function MovieDetail() {
         <div className="date-filter-section mb-10">
           <div className="date-chips flex gap-3 overflow-x-auto pb-4">
             {filterDates.map(date => {
-              const isActive = isSameDay(date, selectedDate);
+              const isActive = date === selectedDate;
               return (
                 <button
-                  key={date.toISOString()}
+                  key={date}
                   className={`date-chip ${isActive ? 'active' : ''}`}
                   onClick={() => setSelectedDate(date)}
                 >
-                  <span className="day-name">{format(date, 'EEE')}</span>
-                  <span className="day-number">{format(date, 'dd MMM')}</span>
+                  <span className="day-name">{formatNepalDate(date, { weekday: 'short' })}</span>
+                  <span className="day-number">{formatNepalDate(date, { day: '2-digit', month: 'short' })}</span>
                 </button>
               );
             })}
@@ -320,7 +328,10 @@ export default function MovieDetail() {
             </div>
           ) : (
             <div className="empty-state mt-4 flex flex-col items-center justify-center">
-              <p className="text-muted text-center mb-4">No showtimes available for {format(selectedDate, 'MMMM d')}.</p>
+              <p className="text-muted text-center mb-4">
+                No showtimes available for{' '}
+                {formatNepalDate(selectedDate, { month: 'long', day: 'numeric' })}.
+              </p>
             </div>
           )}
         </div>
