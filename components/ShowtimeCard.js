@@ -1,12 +1,12 @@
-import { format, parseISO } from 'date-fns';
 import { Clock, Calendar, Users } from 'lucide-react';
+import { formatNepalShowtime, parseNepalShowtime } from '../lib/utils/nepalTime';
 
 export default function ShowtimeCard({ showtime, index, movieTitle }) {
-  const stDate = parseISO(showtime.start_time);
+  const stDate = parseNepalShowtime(showtime.start_time);
 
   // Determine fixed fake occupancy based on time and movie to be stable and a real number
   const movieHash = movieTitle ? movieTitle.length : 10;
-  const timeHash = new Date(showtime.start_time).getHours();
+  const timeHash = stDate.getHours();
   const stableRandOcc = ((movieHash + timeHash + index) % 50) + 10;
 
   return (
@@ -19,11 +19,21 @@ export default function ShowtimeCard({ showtime, index, movieTitle }) {
       <div className="pill-left flex flex-col gap-1-5">
         <span className="time-text flex items-center gap-2">
           <Clock size={14} className="text-muted" />
-          <span>{format(stDate, 'hh:mm a')}</span>
+          <span>
+            {formatNepalShowtime(showtime.start_time, {
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: true,
+            })}
+          </span>
         </span>
         <span className="date-text flex items-center gap-1-5">
           <Calendar size={12} />
-          {format(stDate, 'EEE, d MMM')}
+          {formatNepalShowtime(showtime.start_time, {
+            weekday: 'short',
+            day: 'numeric',
+            month: 'short',
+          })}
         </span>
 
       </div>
