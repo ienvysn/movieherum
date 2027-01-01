@@ -5,61 +5,33 @@ import { Search } from 'lucide-react';
 import { addNepalDays, formatNepalDate, getNepalDateKey } from '../lib/utils/nepalTime';
 
 
-export async function getStaticProps() {
-
-  const { data: movies, error } = await supabase
+// Showtimes are nested per movie because Supabase caps a plain query at 1000 rows.
+async function fetchMovies() {
+  const { data, error } = await supabase
     .from('movies')
-    .select('*')
+    .select('*, showtimes(cinema_id, price, start_time)')
+    .gte('showtimes.start_time', getNepalDateKey())
     .order('created_at', { ascending: false });
+  if (error) throw error;
 
-  if (error) {
+  return data.map(({ showtimes, ...movie }) => {
+    const prices = showtimes.map(st => st.price).filter(price => price !== null);
+    return {
+      ...movie,
+      cinemaCount: new Set(showtimes.map(st => st.cinema_id)).size,
+      minPrice: prices.length > 0 ? Math.min(...prices) : null,
+      availableDates: [...new Set(showtimes.map(st => st.start_time.split('T')[0]))],
+    };
+  });
+}
+
+export async function getStaticProps() {
+  try {
+    return { props: { initialMovies: await fetchMovies() }, revalidate: 60 };
+  } catch (error) {
     console.error('Error fetching movies:', error);
     return { props: { initialMovies: [] }, revalidate: 60 };
   }
-
-  const today = getNepalDateKey();
-  const { data: showtimes } = await supabase
-    .from('showtimes')
-    .select('movie_id, cinema_id, price, start_time')
-    .gte('start_time', today);
-
-  const enrichedMovies = movies.map(movie => {
-    let cinemaCount = 0;
-    let minPrice = null;
-    let availableDates = [];
-
-    if (showtimes) {
-      const movieShowtimes = showtimes.filter(st => st.movie_id === movie.id);
-
-      if (movieShowtimes.length > 0) {
-        const uniqueCinemas = new Set(movieShowtimes.map(st => st.cinema_id));
-        cinemaCount = uniqueCinemas.size;
-
-        const prices = movieShowtimes.filter(st => st.price !== null).map(st => st.price);
-        if (prices.length > 0) {
-          minPrice = Math.min(...prices);
-        }
-
-        const dateSet = new Set(movieShowtimes.map(st => st.start_time.split('T')[0]));
-        availableDates = Array.from(dateSet);
-      }
-    }
-
-    return {
-      ...movie,
-      cinemaCount,
-      minPrice,
-      availableDates
-    };
-  });
-
-  return {
-    props: {
-      initialMovies: enrichedMovies,
-    },
-
-    revalidate: 60,
-  };
 }
 
 export default function Home({ initialMovies }) {
@@ -67,54 +39,11 @@ export default function Home({ initialMovies }) {
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Hydrate movie metadata on the client to avoid stale SSG data
+  // Refresh on the client to avoid stale SSG data
   useEffect(() => {
-    async function hydrateMovies() {
-      const { data: freshMovies, error } = await supabase
-        .from('movies')
-        .select('id, duration, genre, poster_url, synopsis, director, cast, rating');
-
-      const todayDate = getNepalDateKey();
-      const { data: freshShowtimes } = await supabase
-        .from('showtimes')
-        .select('movie_id, cinema_id, price, start_time')
-        .gte('start_time', todayDate);
-
-      if (!error && freshMovies) {
-        setMovies(prevMovies => {
-          return prevMovies.map(prev => {
-            const fresh = freshMovies.find(f => f.id === prev.id);
-            let cinemaCount = prev.cinemaCount;
-            let minPrice = prev.minPrice;
-            let availableDates = prev.availableDates;
-
-            if (freshShowtimes) {
-              const movieShowtimes = freshShowtimes.filter(st => st.movie_id === prev.id);
-              if (movieShowtimes.length > 0) {
-                const uniqueCinemas = new Set(movieShowtimes.map(st => st.cinema_id));
-                cinemaCount = uniqueCinemas.size;
-                const prices = movieShowtimes.filter(st => st.price !== null).map(st => st.price);
-                if (prices.length > 0) minPrice = Math.min(...prices);
-
-                // Use proper date from start_time
-                const dateSet = new Set(movieShowtimes.map(st => st.start_time.split('T')[0]));
-                availableDates = Array.from(dateSet);
-              } else {
-                availableDates = [];
-                cinemaCount = 0;
-                minPrice = null;
-              }
-            }
-
-            if (fresh) {
-              return { ...prev, ...fresh, cinemaCount, minPrice, availableDates };
-            }
-            return { ...prev, cinemaCount, minPrice, availableDates };
-          });
-        });
-      }
-    }
-    hydrateMovies();
+    fetchMovies()
+      .then(setMovies)
+      .catch(error => console.error('Error refreshing movies:', error));
   }, []);
 
   const filterDates = useMemo(() => {

@@ -1,6 +1,7 @@
 import { sendAlert } from "../../../lib/utils/alert";
 import { supabase } from "../../../lib/supabase";
 import { normalizeTitle } from "../../../lib/utils/normalize";
+import { createScrapeRun, getTargetDates } from "../../../lib/utils/scrape";
 
 export const dynamic = "force-dynamic";
 
@@ -31,14 +32,29 @@ function formatDuration(minutes) {
   return `${mins}min`;
 }
 
-function getTicketPrice(dayOfWeek, hourInt) {
-  const isMorning = hourInt < 11;
-  const isKnockoff = dayOfWeek === 3 || dayOfWeek === 4;
+// Published rates, used only when the seat API gives no price.
+function getListedPrice(dayOfWeek, hourInt, is3D) {
+  const isOfferDay = dayOfWeek === 3 || dayOfWeek === 4;
   const isWeekend = dayOfWeek === 0 || dayOfWeek === 5 || dayOfWeek === 6;
+  const base = isOfferDay || hourInt < 11 ? 250 : isWeekend ? 495 : 400;
+  return base + (is3D ? 80 : 0);
+}
 
-  if (isKnockoff) return 185;
-  if (isWeekend) return isMorning ? 185 : 350;
-  return isMorning ? 185 : 300;
+async function getSeatPrice(showIdx, is3D) {
+  try {
+    const url = new URL(`${API_URL}/cinema/show/seats/`);
+    url.searchParams.set("show_idx", showIdx);
+    const res = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(20000) });
+    if (!res.ok) return null;
+    const { data } = await res.json();
+    const prices = (data?.seats || [])
+      .filter((seat) => seat.is_active && seat.price > 0)
+      .map((seat) => seat.price);
+    if (prices.length === 0) return null;
+    return Math.min(...prices) + (is3D ? Number(data.three_d_price) || 0 : 0);
+  } catch {
+    return null;
+  }
 }
 
 export default async function handler(req, res) {
@@ -50,15 +66,8 @@ export default async function handler(req, res) {
   try {
     console.log("🚀 Starting Big Movies Scrape...");
 
-    const targetDates = [];
-    for (let i = 0; i < 4; i++) {
-      const d = new Date();
-      d.setDate(d.getDate() + i);
-      const yyyy = d.getFullYear();
-      const mm = (d.getMonth() + 1).toString().padStart(2, "0");
-      const dd = d.getDate().toString().padStart(2, "0");
-      targetDates.push(`${yyyy}-${mm}-${dd}`);
-    }
+    const targetDates = getTargetDates();
+    const run = createScrapeRun(supabase, "Big Movies");
 
     const { data: allCinemas, error: cineError } = await supabase
       .from("cinemas")
@@ -67,8 +76,6 @@ export default async function handler(req, res) {
     if (cineError || !allCinemas) {
       throw new Error(`Could not load cinemas from DB: ${cineError?.message}`);
     }
-
-    let totalMoviesProcessed = 0;
 
     for (const isoDate of targetDates) {
       console.log(`\n📅 Scraping Big Movies for date: ${isoDate}`);
@@ -86,7 +93,7 @@ export default async function handler(req, res) {
       if (!fetchRes.ok) {
         console.error(`❌ Failed to fetch from Big Movies API: ${fetchRes.status}`);
         await sendAlert(`Failed to fetch from Big Movies API. Status: ${fetchRes.status}`);
-        return res.status(200).json({
+        return res.status(500).json({
           success: false,
           message: `Big Movies API down (Status: ${fetchRes.status})`,
           error: await fetchRes.text(),
@@ -102,16 +109,14 @@ export default async function handler(req, res) {
       }
 
       console.log(`🎬 Picked up ${movies.length} movies from Big Movies.`);
-      totalMoviesProcessed += movies.length;
+
+      run.markCovered(isoDate);
 
       for (const movie of movies) {
         const cleanTitle = normalizeTitle(movie.name);
         if (!cleanTitle) continue;
 
-        const { data: movieRecord, error: mError } = await supabase
-          .from("movies")
-          .upsert(
-            {
+        const movieRecord = await run.saveMovie({
               title: cleanTitle,
               poster_url: movie.poster || null,
               genre: movie.genre || null,
@@ -119,16 +124,9 @@ export default async function handler(req, res) {
               release_date: movie.release_date
                 ? movie.release_date.split("T")[0]
                 : null,
-            },
-            { onConflict: "title" }
-          )
-          .select()
-          .single();
+            });
 
-        if (mError || !movieRecord) {
-          console.log(`⏩ Skipping movie ${cleanTitle}: ${mError?.message}`);
-          continue;
-        }
+        if (!movieRecord) continue;
 
         let cinemaMatch = allCinemas.find((dbCine) => {
           const dbNameClean = dbCine.mall_name?.toLowerCase().trim() || "";
@@ -151,7 +149,7 @@ export default async function handler(req, res) {
             .single();
 
           if (createErr || !newCinema) {
-            console.error(`❌ Failed to auto-create cinema "Big Movies":`, createErr?.message);
+            run.fail(`could not create cinema: ${createErr?.message}`);
             continue;
           }
           cinemaMatch = newCinema;
@@ -174,30 +172,25 @@ export default async function handler(req, res) {
           const hourInt = parseInt(startTime.slice(11, 13), 10);
           const dayOfWeek = new Date(`${isoDate}T00:00:00`).getDay();
 
+          const is3D = /3d/i.test(show.roll_quality || movie.roll_quality || "");
+          const price =
+            (await getSeatPrice(show.show_idx, is3D)) ?? getListedPrice(dayOfWeek, hourInt, is3D);
+
           const bookingUrl = `${WEBSITE_URL}/movie/${movie.idx}/booking/${show.show_idx}`;
 
-          const { error: sError } = await supabase.from("showtimes").upsert(
-            {
+          await run.saveShow({
               movie_id: movieRecord.id,
               cinema_id: cinemaMatch.id,
               start_time: `${startTime}:00`,
-              price: getTicketPrice(dayOfWeek, hourInt),
+              price,
               booking_url: bookingUrl,
-            },
-            { onConflict: "movie_id, cinema_id, start_time" }
-          );
-
-          if (sError) {
-            console.error(`❌ DB Error for ${cleanTitle}:`, sError.message);
-          }
+            });
         }
       }
     }
 
-    return res.status(200).json({
-      success: true,
-      message: `Sync Completed. Processed ${totalMoviesProcessed} movies across ${targetDates.length} days.`,
-    });
+    const result = await run.finish();
+    return res.status(result.success ? 200 : 500).json(result);
   } catch (error) {
     console.error("💥 Critical Scraper Error:", error.message);
     await sendAlert(`Critical error in bigmovies.js: ${error.message}`);

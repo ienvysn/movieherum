@@ -1,6 +1,7 @@
 import { sendAlert } from "../../../lib/utils/alert";
 import { supabase } from "../../../lib/supabase";
 import { fetchTMDBDetails } from "../../../lib/tmdb";
+import { withoutEmpty } from "../../../lib/utils/scrape";
 
 export const dynamic = "force-dynamic";
 
@@ -29,13 +30,11 @@ export default async function handler(req, res) {
     const stDeleteCount = deletedShowtimes?.length || 0;
     console.log(`✅ Deleted ${stDeleteCount} expired showtimes.`);
 
-    const { data: allMovies, error: fetchAllError } = await supabase.from("movies").select("id, title, tmdb_id");
+    const { data: allMovies, error: fetchAllError } = await supabase.from("movies").select("id, title, tmdb_id, showtimes(id)").limit(1, { referencedTable: "showtimes" });
     if (fetchAllError) throw new Error(`Failed to fetch movies: ${fetchAllError.message}`);
 
-    const { data: activeShowtimes, error: fetchActiveError } = await supabase.from("showtimes").select("movie_id");
-    if (fetchActiveError) throw new Error(`Failed to fetch active showtimes: ${fetchActiveError.message}`);
-
-    const activeMovieIds = new Set(activeShowtimes.map(st => st.movie_id));
+    // Asking per movie avoids Supabase's 1000-row cap, which would make active movies look orphaned.
+    const activeMovieIds = new Set(allMovies.filter(m => m.showtimes.length > 0).map(m => m.id));
     const orphanedMovieIds = allMovies.filter(m => !activeMovieIds.has(m.id)).map(m => m.id);
 
     let orphanedDeleteCount = 0;
@@ -74,7 +73,7 @@ export default async function handler(req, res) {
         if (details) {
           const { error: updateError } = await supabase
             .from("movies")
-            .update({
+            .update(withoutEmpty({
               tmdb_id: details.tmdb_id,
               duration: details.duration,
               release_date: details.release_date,
@@ -82,8 +81,7 @@ export default async function handler(req, res) {
               director: details.director,
               cast: details.cast,
               rating: details.rating,
-              details_source: details.details_source || 'TMDB'
-            })
+            }))
             .eq("id", movie.id);
 
           if (updateError) {

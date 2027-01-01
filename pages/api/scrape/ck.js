@@ -1,6 +1,7 @@
 import { sendAlert } from "../../../lib/utils/alert";
 import { supabase } from "../../../lib/supabase";
 import { normalizeTitle } from "../../../lib/utils/normalize";
+import { createScrapeRun, getTargetDates, toMonthFirst } from "../../../lib/utils/scrape";
 
 export const dynamic = "force-dynamic";
 
@@ -42,21 +43,12 @@ export default async function handler(req, res) {
       throw new Error(`Could not load cinemas from DB: ${cineError?.message}`);
     }
 
-    const targetDates = [];
-    for (let i = 0; i < 4; i++) {
-      const d = new Date();
-      d.setDate(d.getDate() + i);
-      const mm = (d.getMonth() + 1).toString().padStart(2, "0");
-      const dd = d.getDate().toString().padStart(2, "0");
-      const yyyy = d.getFullYear();
-      targetDates.push(`${mm}-${dd}-${yyyy}`);
-    }
-
-    let totalMoviesProcessed = 0;
+    const targetDates = getTargetDates();
+    const run = createScrapeRun(supabase, "CK Cinemas");
 
     for (const targetDate of targetDates) {
       console.log(`📅 Fetching CK Cinemas data for date: ${targetDate}`);
-      const body = `ShowDate=${targetDate}`;
+      const body = `ShowDate=${toMonthFirst(targetDate)}`;
 
       const listRes = await fetch(
         "https://www.ckcinemas.com/showtimings/GetMovieDetailList",
@@ -71,7 +63,7 @@ export default async function handler(req, res) {
       if (!listRes.ok) {
         console.error(`❌ Failed to fetch from CK Cinemas API: ${listRes.status}`);
         await sendAlert(`Failed to fetch from CK Cinemas API. Status: ${listRes.status}`);
-        return res.status(200).json({
+        return res.status(500).json({
             success: false,
             message: `CK Cinemas API down (Status: ${listRes.status})`,
             error: await listRes.text()
@@ -85,7 +77,7 @@ export default async function handler(req, res) {
         continue;
       }
 
-      totalMoviesProcessed += movies.length;
+      run.markCovered(targetDate);
 
       for (const movie of movies) {
         const cleanTitle = normalizeTitle(movie.MovieName);
@@ -94,25 +86,15 @@ export default async function handler(req, res) {
           continue;
         }
 
-        const { data: movieRecord, error: mError } = await supabase
-          .from("movies")
-          .upsert(
-            {
+        const movieRecord = await run.saveMovie({
               title: cleanTitle,
               poster_url: movie.PostImage
-                ? `https://www.ckcinemas.com/images/movie/${movie.PostImage}`
+                ? `https://www.ckcinemas.com/images/cinema/movies/poster/${movie.PostImage}`
                 : null,
               genre: movie.Genre || null,
-            },
-            { onConflict: "title" }
-          )
-          .select()
-          .single();
+            });
 
-        if (mError || !movieRecord) {
-          console.log(`⏩ Skipping movie ${cleanTitle}: ${mError?.message}`);
-          continue;
-        }
+        if (!movieRecord) continue;
 
         if (movie.ShowScreens && Array.isArray(movie.ShowScreens)) {
           for (const screen of movie.ShowScreens) {
@@ -141,10 +123,7 @@ export default async function handler(req, res) {
                 .single();
 
               if (createErr || !newCinema) {
-                console.error(
-                  `❌ Failed to auto-create cinema "${locationName}":`,
-                  createErr?.message
-                );
+                run.fail(`could not create cinema: ${createErr?.message}`);
                 continue;
               } else {
                 console.log(
@@ -170,25 +149,17 @@ export default async function handler(req, res) {
                 const goldMorn = [200, 150, 150, 200, 200, 200, 200];
                 const goldAftn = [400, 300, 300, 200, 200, 400, 400];
 
-                const ticketPrice = isMorning ? goldMorn[dayOfWeek] : goldAftn[dayOfWeek];
+                const surcharge3D = movie.RollQuality === "3D" ? 80 : 0;
+                const ticketPrice =
+                  (isMorning ? goldMorn[dayOfWeek] : goldAftn[dayOfWeek]) + surcharge3D;
 
-                const { error: sError } = await supabase.from("showtimes").upsert(
-                  {
+                await run.saveShow({
                     movie_id: movieRecord.id,
                     cinema_id: cinemaMatch.id,
                     start_time: startTimeIso,
                     price: ticketPrice,
                     booking_url: `https://www.ckcinemas.com/showdetail/${show.ShowID}`,
-                  },
-                  { onConflict: "movie_id, cinema_id, start_time" }
-                );
-
-                if (sError) {
-                  console.error(
-                    `❌ DB Error for ${cleanTitle} at ${startTimeIso}:`,
-                    sError.message
-                  );
-                }
+                  });
               }
             }
           }
@@ -196,13 +167,11 @@ export default async function handler(req, res) {
       }
     }
 
-    return res.status(200).json({
-      success: true,
-      message: `Sync Completed. Processed ${totalMoviesProcessed} movies across ${targetDates.length} days.`,
-    });
+    const result = await run.finish();
+    return res.status(result.success ? 200 : 500).json(result);
   } catch (error) {
     console.error("💥 Critical Scraper Error:", error.message);
     await sendAlert(`Critical error in ck.js: ${error.message}`);
-    return res.status(200).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 }

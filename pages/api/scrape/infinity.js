@@ -1,6 +1,7 @@
 import { sendAlert } from "../../../lib/utils/alert";
 import { supabase } from "../../../lib/supabase";
 import { normalizeTitle } from "../../../lib/utils/normalize";
+import { createScrapeRun, getTargetDates, toMonthFirst } from "../../../lib/utils/scrape";
 
 export const dynamic = "force-dynamic";
 
@@ -27,18 +28,8 @@ export default async function handler(req, res) {
     console.log("🚀 Starting Infinity Movies Scrape...");
 
 
-    const targetDates = [];
-    const dateObjs = [];
-    for (let i = 0; i < 4; i++) {
-      const d = new Date();
-      d.setDate(d.getDate() + i);
-      const yyyy = d.getFullYear();
-      const mm = (d.getMonth() + 1).toString().padStart(2, "0");
-      const dd = d.getDate().toString().padStart(2, "0");
-
-      targetDates.push(`${mm}-${dd}-${yyyy}`);
-      dateObjs.push(`${yyyy}-${mm}-${dd}`);
-    }
+    const targetDates = getTargetDates();
+    const run = createScrapeRun(supabase, "Infinity");
 
     const { data: allCinemas, error: cineError } = await supabase
       .from("cinemas")
@@ -48,11 +39,8 @@ export default async function handler(req, res) {
       throw new Error(`Could not load cinemas from DB: ${cineError?.message}`);
     }
 
-    let totalMoviesProcessed = 0;
-
-    for (let i = 0; i < targetDates.length; i++) {
-      const showDate = targetDates[i];
-      const isoDate = dateObjs[i];
+    for (const isoDate of targetDates) {
+      const showDate = toMonthFirst(isoDate);
       console.log(`\n📅 Scraping Infinity Movies for date: ${showDate}`);
 
       const payload = new URLSearchParams();
@@ -82,7 +70,7 @@ export default async function handler(req, res) {
       if (!fetchRes.ok) {
         console.error(`❌ Failed to fetch from Infinity Movies API: ${fetchRes.status}`);
         await sendAlert(`Failed to fetch from Infinity Movies API. Status: ${fetchRes.status}`);
-        return res.status(200).json({
+        return res.status(500).json({
             success: false,
             message: `Infinity Movies API down (Status: ${fetchRes.status})`,
             error: await fetchRes.text()
@@ -93,7 +81,7 @@ export default async function handler(req, res) {
       try {
         movies = await fetchRes.json();
       } catch (e) {
-        console.error(`❌ Failed to parse JSON for date ${showDate}`);
+        run.fail(`invalid JSON for ${showDate}`);
         continue;
       }
 
@@ -103,7 +91,8 @@ export default async function handler(req, res) {
       }
 
       console.log(`🎬 Picked up ${movies.length} movies from Infinity Movies.`);
-      totalMoviesProcessed += movies.length;
+
+      run.markCovered(isoDate);
 
       for (const movie of movies) {
         const cleanTitle = normalizeTitle(movie.Movie);
@@ -112,25 +101,15 @@ export default async function handler(req, res) {
           continue;
         }
 
-        const { data: movieRecord, error: mError } = await supabase
-          .from("movies")
-          .upsert(
-            {
+        const movieRecord = await run.saveMovie({
               title: cleanTitle,
               poster_url: movie.PostImage
                 ? `https://infinitymovies.com.np/images/movie/${movie.PostImage}`
                 : null,
               genre: movie.MovieGenre || null,
-            },
-            { onConflict: "title" }
-          )
-          .select()
-          .single();
+            });
 
-        if (mError || !movieRecord) {
-          console.log(`⏩ Skipping movie ${cleanTitle}: ${mError?.message}`);
-          continue;
-        }
+        if (!movieRecord) continue;
 
         const locationName = "Infinity Movies";
 
@@ -154,7 +133,7 @@ export default async function handler(req, res) {
             .single();
 
           if (createErr || !newCinema) {
-            console.error(`❌ Failed to auto-create cinema "${locationName}":`, createErr?.message);
+            run.fail(`could not create cinema: ${createErr?.message}`);
             continue;
           } else {
             console.log(`✅ Successfully created cinema: "${newCinema.mall_name}"`);
@@ -182,33 +161,26 @@ export default async function handler(req, res) {
           const morning = [150, 150, 150, 150, 150, 150, 150];
           const afternoon = [300, 250, 150, 150, 250, 300, 300];
 
-          const ticketPrice = isMorning ? morning[dayOfWeek] : afternoon[dayOfWeek];
+          const surcharge3D = movie.RollQuality === "3D" ? 50 : 0;
+          const ticketPrice =
+            (isMorning ? morning[dayOfWeek] : afternoon[dayOfWeek]) + surcharge3D;
 
-          const { error: sError } = await supabase.from("showtimes").upsert(
-            {
+          await run.saveShow({
               movie_id: movieRecord.id,
               cinema_id: cinemaMatch.id,
               start_time: startTimeIso,
               price: ticketPrice,
               booking_url: bookingUrl,
-            },
-            { onConflict: "movie_id, cinema_id, start_time" }
-          );
-
-          if (sError) {
-            console.error(`❌ DB Error for ${cleanTitle}:`, sError.message);
-          }
+            });
         }
       }
     }
 
-    return res.status(200).json({
-      success: true,
-      message: `Sync Completed. Processed ${totalMoviesProcessed} movies across ${targetDates.length} days.`,
-    });
+    const result = await run.finish();
+    return res.status(result.success ? 200 : 500).json(result);
   } catch (error) {
     console.error("💥 Critical Scraper Error:", error.message);
     await sendAlert(`Critical error in infinity.js: ${error.message}`);
-    return res.status(200).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 }

@@ -1,6 +1,7 @@
 import { sendAlert } from "../../../lib/utils/alert";
 import { supabase } from "../../../lib/supabase";
 import { normalizeTitle } from "../../../lib/utils/normalize";
+import { createScrapeRun, getTargetDates } from "../../../lib/utils/scrape";
 
 export const dynamic = "force-dynamic";
 
@@ -12,15 +13,8 @@ export default async function handler(req, res) {
   try {
     console.log("🚀 Starting One Cinemas Scrape...");
 
-    const targetDates = [];
-    for (let i = 0; i < 4; i++) {
-      const d = new Date();
-      d.setDate(d.getDate() + i);
-      const yyyy = d.getFullYear();
-      const mm = (d.getMonth() + 1).toString().padStart(2, "0");
-      const dd = d.getDate().toString().padStart(2, "0");
-      targetDates.push(`${yyyy}-${mm}-${dd}`);
-    }
+    const targetDates = getTargetDates();
+    const run = createScrapeRun(supabase, "One Cinemas");
 
     const { data: allCinemas, error: cineError } = await supabase
       .from("cinemas")
@@ -52,8 +46,7 @@ export default async function handler(req, res) {
       });
 
       if (!fetchRes.ok) {
-          console.error(`❌ Failed to fetch from One Cinemas API: ${fetchRes.status}`);
-        await sendAlert(`Failed to fetch from One Cinemas API. Status: ${fetchRes.status}`);
+          run.fail(`schedule for ${showDate} returned ${fetchRes.status}`);
           continue;
       }
 
@@ -65,6 +58,8 @@ export default async function handler(req, res) {
 
       console.log(`🎬 Picked up ${data.length} items from One Cinemas.`);
 
+      run.markCovered(showDate);
+
       for (const movie of data) {
         const cleanTitle = normalizeTitle(movie.Movie);
         if (!cleanTitle) {
@@ -72,10 +67,7 @@ export default async function handler(req, res) {
           continue;
         }
 
-        const { data: movieRecord, error: mError } = await supabase
-          .from("movies")
-          .upsert(
-            {
+        const movieRecord = await run.saveMovie({
               title: cleanTitle,
               poster_url: movie.PostImage
                 ? movie.PostImage.startsWith("http")
@@ -83,16 +75,9 @@ export default async function handler(req, res) {
                   : `https://onecinemas.com.np/images/cinema/movies/poster/${movie.PostImage}`
                 : null,
               genre: movie.MovieGenre || null,
-            },
-            { onConflict: "title" },
-          )
-          .select()
-          .single();
+            });
 
-        if (mError || !movieRecord) {
-          console.log(`⏩ Skipping movie ${cleanTitle}: ${mError?.message}`);
-          continue;
-        }
+        if (!movieRecord) continue;
 
         try {
           const detailPayload = new URLSearchParams();
@@ -111,7 +96,9 @@ export default async function handler(req, res) {
             body: detailPayload.toString()
           });
 
-          if (showtimesRes.ok) {
+          if (!showtimesRes.ok) {
+             run.fail(`showtimes for ${cleanTitle} returned ${showtimesRes.status}`);
+          } else {
              const showtimesData = await showtimesRes.json();
              const screenList = showtimesData.ScreenList || [];
 
@@ -137,7 +124,7 @@ export default async function handler(req, res) {
                      .single();
 
                    if (createErr || !newCinema) {
-                     console.error(`❌ Failed to auto-create cinema "${locationName}":`, createErr?.message);
+                     run.fail(`could not create cinema: ${createErr?.message}`);
                      continue;
                    } else {
                      console.log(`✅ Successfully created cinema: "${newCinema.mall_name}"`);
@@ -177,38 +164,33 @@ export default async function handler(req, res) {
                           ticketPrice = isMorning ? epPremiumMorning[dayOfWeek] : epPremiumAfternoon[dayOfWeek];
                       } else {
                           const epAudiMorning = [250, 250, 250, 250, 250, 250, 250];
-                          const epAudiAfternoon = [450, 400, 250, 250, 400, 450, 450];
+                          const epAudiAfternoon = [475, 400, 250, 250, 400, 475, 475];
                           ticketPrice = isMorning ? epAudiMorning[dayOfWeek] : epAudiAfternoon[dayOfWeek];
                       }
                    }
 
-                   const { error: sError } = await supabase.from("showtimes").upsert(
-                      {
+                   if (ticketPrice !== null && showtimesData.MovieInfo?.RollQuality === "3D") {
+                      ticketPrice += 50;
+                   }
+
+                   await run.saveShow({
                         movie_id: movieRecord.id,
                         cinema_id: cinemaMatch.id,
                         start_time: formattedStartTime,
                         price: ticketPrice,
                         booking_url: `https://onecinemas.com.np/showdetail/${show.ShowID}`,
-                      },
-                      { onConflict: "movie_id, cinema_id, start_time" },
-                   );
-
-                   if (sError) {
-                      console.error(`❌ DB Error for ${cleanTitle} at ${locationName}:`, sError.message);
-                   }
+                      });
                 }
              }
           }
         } catch (err) {
-           console.error(`Failed to fetch showtimes for ${cleanTitle}: ${err.message}`);
+           run.fail(`showtimes for ${cleanTitle}: ${err.message}`);
         }
       } // end movie loop
     } // end date loop
 
-    return res.status(200).json({
-        success: true,
-        message: "Sync Completed",
-    });
+    const result = await run.finish();
+    return res.status(result.success ? 200 : 500).json(result);
 
   } catch (error) {
     console.error("💥 Critical Scraper Error:", error.message);

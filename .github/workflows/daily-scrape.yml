@@ -2,7 +2,9 @@ name: Daily Cinema Scraper
 
 on:
   schedule:
+    # GitHub often starts these hours late. Nepal time is UTC+5:45.
     - cron: "15 19 * * *"
+    - cron: "37 14 * * *"
   workflow_dispatch:
 
 jobs:
@@ -36,44 +38,24 @@ jobs:
       - name: Run All Scrapers
         run: |
           set -euo pipefail
-          echo "Cleaning up expired showtimes..."
-          curl -fsS --retry 3 --retry-all-errors -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" http://127.0.0.1:3000/api/scrape/cleanup
+          failed=0
+          # cleanup runs last: it also looks up details for newly added movies.
+          for name in bigmovies ranjana infinity ck one fcube cleanup; do
+            echo "Running $name..."
+            curl -sS --fail-with-body --retry 1 --retry-delay 30 --retry-all-errors \
+              -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+              "http://127.0.0.1:3000/api/scrape/$name" || failed=1
+            echo
+          done
+          exit $failed
 
-          echo "Starting BigMovies Scraper..."
-          curl -fsS --retry 3 --retry-all-errors -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" http://127.0.0.1:3000/api/scrape/bigmovies
-
-          echo "Starting Ranjana Scraper..."
-          curl -fsS --retry 3 --retry-all-errors -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" http://127.0.0.1:3000/api/scrape/ranjana
-
-          echo "Starting Infinity Scraper..."
-          curl -fsS --retry 3 --retry-all-errors -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" http://127.0.0.1:3000/api/scrape/infinity
-
-          echo "Starting CK Scraper..."
-          curl -fsS --retry 3 --retry-all-errors -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" http://127.0.0.1:3000/api/scrape/ck
-
-          echo "Starting One Scraper..."
-          curl -fsS --retry 3 --retry-all-errors -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" http://127.0.0.1:3000/api/scrape/one
-
-          echo "Starting Ini Scraper..."
-          curl -fsS --retry 3 --retry-all-errors -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" http://127.0.0.1:3000/api/scrape/ini
-
-          echo "Starting Fcube Scraper..."
-          curl -fsS --retry 3 --retry-all-errors -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" http://127.0.0.1:3000/api/scrape/fcube
-
-          echo "All scraping tasks have completed successfully!"
-
-      # QFX uses a v3 API with a token published in its frontend bundle. The
-      # script reads that token at runtime and runs isolated from the other scrapers.
-      - name: Run QFX Scraper (v3 API, isolated)
-        continue-on-error: true
+      # QFX and INI block GitHub's servers, so scripts/ runs them on a home computer.
+      - name: Check QFX and INI Data Is Fresh
+        if: always()
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
-          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
-          QFX_API_TOKEN: ${{ secrets.QFX_API_TOKEN }}
-        run: |
-          echo "Starting QFX Scraper (v3 API)..."
-          node scripts/scrape-qfx.mjs
+        run: node scripts/check-freshness.mjs
 
       - name: Display Server Logs on Failure
         if: failure()

@@ -1,25 +1,9 @@
-import { createClient } from "@supabase/supabase-js";
-import dotenv from "dotenv";
-import path from "path";
-import { fileURLToPath } from "url";
+import "./env.mjs";
 import { fetchTMDBDetails } from "../lib/tmdb.js";
 import { normalizeTitle } from "../lib/utils/normalize.js";
+import { createScrapeRun, getTargetDates } from "../lib/utils/scrape.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-dotenv.config({ path: path.join(__dirname, "..", ".env.local"), quiet: true });
-dotenv.config({ path: path.join(__dirname, "..", ".env"), quiet: true });
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY;
-
-if (!supabaseUrl || !supabaseAnonKey) {
-  console.error("❌ Missing Supabase Environment Variables (NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY)");
-  process.exit(1);
-}
-
-const supabase = createClient(supabaseUrl, supabaseAnonKey);
+const { supabase } = await import("../lib/supabase.js");
 
 const QFX_WEB = "https://www.qfxcinemas.com";
 const QFX_API = "https://web-api.qfxcinemas.com";
@@ -54,19 +38,6 @@ function formatDuration(minutes) {
   return `${mins}min`;
 }
 
-function getTargetDates(days) {
-  const dates = [];
-  for (let i = 0; i < days; i++) {
-    const d = new Date();
-    d.setDate(d.getDate() + i);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    dates.push(`${yyyy}-${mm}-${dd}`);
-  }
-  return dates;
-}
-
 async function readText(url) {
   const res = await fetch(url, {
     headers: { "user-agent": USER_AGENT, accept: "*/*" },
@@ -77,10 +48,18 @@ async function readText(url) {
 }
 
 // QFX ships a public API token in its frontend bundle. Read it on every run so
-// token rotations don't require a code change. An explicit env var wins.
+// token rotations don't require a code change. The env var is a fallback.
 async function getApiToken() {
-  if (process.env.QFX_API_TOKEN) return process.env.QFX_API_TOKEN;
+  try {
+    return await readBundleToken();
+  } catch (error) {
+    if (!process.env.QFX_API_TOKEN) throw error;
+    console.warn(`⚠️  ${error.message}; using QFX_API_TOKEN`);
+    return process.env.QFX_API_TOKEN;
+  }
+}
 
+async function readBundleToken() {
   const html = await readText(`${QFX_WEB}/`);
   const bundleMatch = html.match(/<script[^>]+src="([^"]+\.js)"/i);
   if (!bundleMatch) throw new Error("Could not find the QFX frontend bundle");
@@ -211,17 +190,14 @@ async function scrapeQFX() {
     moviesFound: 0,
     moviesUpserted: 0,
     moviesSkipped: 0,
-    showtimesUpserted: 0,
-    showtimeErrors: 0,
     cinemasCreated: 0,
   };
 
-  let fatalError = null;
+  const run = createScrapeRun(supabase, "QFX");
 
   try {
     console.log("🔑 Resolving QFX API token...");
     const token = await getApiToken();
-    console.log(`✅ Using QFX API token (${token.slice(0, 16)}...)`);
 
     console.log("📡 Fetching movie list and showtimes via QFX v3 API...");
     const { movies, dates } = await fetchMovieList(token, targetDates[0]);
@@ -234,6 +210,9 @@ async function scrapeQFX() {
     const uniqueMovies = Array.from(new Map(movies.map((m) => [m.movie_id, m])).values());
     stats.moviesFound = uniqueMovies.length;
     console.log(`🎬 Unique movies: ${uniqueMovies.length}`);
+
+    // One response holds every date.
+    targetDates.forEach(run.markCovered);
 
     // Pre-load cinemas
     const { data: allCinemas, error: cineError } = await supabase
@@ -302,7 +281,7 @@ async function scrapeQFX() {
           .single();
 
         if (mError || !movieRecord) {
-          console.error(`   ❌ Movie upsert failed for ${cleanTitle}: ${mError?.message}`);
+          run.fail(`could not save movie "${cleanTitle}": ${mError?.message}`);
           stats.moviesSkipped++;
           continue;
         }
@@ -324,7 +303,7 @@ async function scrapeQFX() {
                 .select()
                 .single();
               if (cErr || !newCine) {
-                console.log(`   ⚠️  Could not create cinema ${show.apiCineName}: ${cErr?.message}`);
+                run.fail(`could not create cinema ${show.apiCineName}: ${cErr?.message}`);
                 continue;
               }
               cinemaMatch = newCine;
@@ -332,36 +311,24 @@ async function scrapeQFX() {
               stats.cinemasCreated++;
             }
 
-            const { error: sError } = await supabase.from("showtimes").upsert(
-              {
-                movie_id: movieRecord.id,
-                cinema_id: cinemaMatch.id,
-                start_time: show.startTime,
-                price: show.price,
-                booking_url: show.bookingUrl,
-              },
-              { onConflict: "movie_id, cinema_id, start_time" }
-            );
-
-            if (sError) {
-              console.error(`   ❌ Showtime upsert error: ${sError.message}`);
-              stats.showtimeErrors++;
-            } else {
-              stats.showtimesUpserted++;
-            }
+            await run.saveShow({
+              movie_id: movieRecord.id,
+              cinema_id: cinemaMatch.id,
+              start_time: show.startTime,
+              price: show.price,
+              booking_url: show.bookingUrl,
+            });
           } catch (recErr) {
-            console.error(`   ⚠️  Showtime error: ${recErr.message}`);
-            stats.showtimeErrors++;
+            run.fail(`show error: ${recErr.message}`);
           }
         }
       } catch (movieErr) {
-        console.error(`❌ Error processing ${cleanTitle}: ${movieErr.message}`);
+        run.fail(`error processing ${cleanTitle}: ${movieErr.message}`);
         stats.moviesSkipped++;
       }
     }
   } catch (err) {
-    fatalError = err;
-    console.error("💥 Fatal QFX scrape error:", err.message);
+    run.fail(err.message);
   }
 
   console.log("\n📊 QFX Scrape summary:");
@@ -369,20 +336,9 @@ async function scrapeQFX() {
   console.log(`   movies upserted:   ${stats.moviesUpserted}`);
   console.log(`   movies skipped:    ${stats.moviesSkipped}`);
   console.log(`   cinemas created:   ${stats.cinemasCreated}`);
-  console.log(`   showtimes upserted:${stats.showtimesUpserted}`);
-  console.log(`   showtime errors:   ${stats.showtimeErrors}`);
 
-  if (fatalError) {
-    process.exit(1);
-  }
-
-  // If we found movies but upserted nothing, treat as failure (likely parsing/API issue).
-  if (stats.moviesFound > 0 && stats.moviesUpserted === 0) {
-    console.error("❌ Movies were found but none were upserted. Failing.");
-    process.exit(1);
-  }
-
-  console.log("✅ QFX scrape finished.");
+  const result = await run.finish();
+  if (!result.success) process.exitCode = 1;
 }
 
 scrapeQFX().catch((e) => {
