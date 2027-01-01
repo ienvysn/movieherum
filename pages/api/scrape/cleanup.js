@@ -1,5 +1,5 @@
 import { sendAlert } from "../../../lib/utils/alert";
-import { supabase } from "../../../lib/supabase";
+import { supabase } from "../../../lib/supabaseAdmin";
 import { fetchTMDBDetails } from "../../../lib/tmdb";
 import { withoutEmpty } from "../../../lib/utils/scrape";
 

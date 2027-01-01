@@ -2,7 +2,7 @@ import "./env.mjs";
 import { normalizeTitle } from "../lib/utils/normalize.js";
 import { createScrapeRun } from "../lib/utils/scrape.js";
 
-const { supabase } = await import("../lib/supabase.js");
+const { supabase } = await import("../lib/supabaseAdmin.js");
 
 const API_URL = "https://api-prod.inicinemas.com/api/v1/shows";
 // Kathmandu Valley only: INI's location name -> cinemas.mall_name. To expand, add a line.

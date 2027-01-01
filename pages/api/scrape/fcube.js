@@ -1,5 +1,5 @@
 import { sendAlert } from "../../../lib/utils/alert";
-import { supabase } from "../../../lib/supabase";
+import { supabase } from "../../../lib/supabaseAdmin";
 import { getNepalDateKey } from "../../../lib/utils/nepalTime";
 import { normalizeTitle } from "../../../lib/utils/normalize";
 import { createScrapeRun, getTargetDates } from "../../../lib/utils/scrape";

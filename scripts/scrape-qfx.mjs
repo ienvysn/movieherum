@@ -3,7 +3,7 @@ import { fetchTMDBDetails } from "../lib/tmdb.js";
 import { normalizeTitle } from "../lib/utils/normalize.js";
 import { createScrapeRun, getTargetDates } from "../lib/utils/scrape.js";
 
-const { supabase } = await import("../lib/supabase.js");
+const { supabase } = await import("../lib/supabaseAdmin.js");
 
 const QFX_WEB = "https://www.qfxcinemas.com";
 const QFX_API = "https://web-api.qfxcinemas.com";
